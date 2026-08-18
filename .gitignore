@@ -1,0 +1,22 @@
+# Build artifacts
+bin/
+obj/
+*.user
+*.suo
+
+# NuGet packages (restore via packages.config)
+packages/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# OS
+Thumbs.db
+.DS_Store
