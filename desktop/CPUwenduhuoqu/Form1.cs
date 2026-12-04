@@ -9,6 +9,11 @@ using LibreHardwareMonitor.Hardware;
 
 namespace CPUwenduhuoqu
 {
+    /// <summary>
+    /// 主窗体：读取本机 CPU/GPU 温度（LibreHardwareMonitor），每 5 秒交替以
+    /// "CPUxx.x" / "GPUxx.x"（换行结尾）发送到串口，驱动 ESP32 风扇控制器；
+    /// 最小化时隐藏到系统托盘。
+    /// </summary>
     public partial class Form1 : Form
     {
         private const int UpdateIntervalMs = 5000;
@@ -432,6 +437,14 @@ namespace CPUwenduhuoqu
             });
         }
 
+        /// <summary>格式化温度标签：有值显示 "xx.x °C"，无值显示 "--"。</summary>
+        private static string FormatTemperatureLabel(string prefix, float? temperature)
+        {
+            return temperature.HasValue
+                ? prefix + temperature.Value.ToString("F1") + " °C"
+                : prefix + "--";
+        }
+
         private void DoUpdateAndSend()
         {
             // 初始化尚未完成或失败时静默跳过（状态标签已有提示）
@@ -453,30 +466,16 @@ namespace CPUwenduhuoqu
             // 更新温度标签；读不到时显示 "--"
             BeginInvokeIfNeeded(() =>
             {
-                cpuTempLabel.Text = cpu.HasValue
-                    ? "CPU Temp: " + cpu.Value.ToString("F1") + " °C"
-                    : "CPU Temp: --";
-                gpuTempLabel.Text = gpu.HasValue
-                    ? "GPU Temp: " + gpu.Value.ToString("F1") + " °C"
-                    : "GPU Temp: --";
+                cpuTempLabel.Text = FormatTemperatureLabel("CPU Temp: ", cpu);
+                gpuTempLabel.Text = FormatTemperatureLabel("GPU Temp: ", gpu);
             });
 
             // 每 5 秒交替发送 CPU / GPU 温度，与 ESP32 端协议一致（"CPU65.3" / "GPU55.0"）
-            string dataToSend = null;
-            if (timerCounter % 2 == 0)
-            {
-                if (cpu.HasValue)
-                {
-                    dataToSend = "CPU" + cpu.Value.ToString("F1");
-                }
-            }
-            else
-            {
-                if (gpu.HasValue)
-                {
-                    dataToSend = "GPU" + gpu.Value.ToString("F1");
-                }
-            }
+            bool sendCpu = (timerCounter % 2 == 0);
+            float? selectedTemperature = sendCpu ? cpu : gpu;
+            string dataToSend = selectedTemperature.HasValue
+                ? (sendCpu ? "CPU" : "GPU") + selectedTemperature.Value.ToString("F1")
+                : null;
             timerCounter++;
 
             if (dataToSend != null && SendDataToSerialPort(dataToSend))
