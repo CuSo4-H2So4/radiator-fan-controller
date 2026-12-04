@@ -54,6 +54,8 @@ namespace CPUwenduhuoqu
 
         public Form1()
         {
+            // 整窗双缓冲：大号温度数字每 5 秒刷新时不闪烁
+            this.DoubleBuffered = true;
             InitializeComponent();
             SetupTrayIcon();
             this.Resize += Form1_Resize;
@@ -64,8 +66,18 @@ namespace CPUwenduhuoqu
         private void SetupTrayIcon()
         {
             trayIcon = new System.Windows.Forms.NotifyIcon();
-            trayIcon.Icon = LoadTrayIcon();
-            trayIcon.Text = "CPU温度监控（双击恢复）";
+            // 程序自绘的青色风扇图标（项目没有 .ico 资源）；绘制失败再退回 exe 图标 / 系统默认图标
+            Icon icon;
+            try
+            {
+                icon = Theme.CreateTrayIcon();
+            }
+            catch
+            {
+                icon = null;
+            }
+            trayIcon.Icon = icon ?? LoadTrayIcon();
+            trayIcon.Text = TrayText(null, null);
             trayIcon.Visible = true;
 
             trayMenu = new System.Windows.Forms.ContextMenuStrip();
@@ -78,7 +90,7 @@ namespace CPUwenduhuoqu
         }
 
         /// <summary>
-        /// 托盘图标：优先用程序自身图标。注意 ExtractAssociatedIcon 取不到图标时不抛异常而是返回 null，
+        /// 兜底托盘图标：程序自身图标。注意 ExtractAssociatedIcon 取不到图标时不抛异常而是返回 null，
         /// 必须显式判空并退回系统默认图标；否则托盘里没有图标，窗口最小化后无从恢复。
         /// </summary>
         private static Icon LoadTrayIcon()
@@ -98,12 +110,40 @@ namespace CPUwenduhuoqu
             return SystemIcons.Application;
         }
 
+        /// <summary>
+        /// 托盘悬停文字：名称 + 实时温度 + 串口状态。.NET Framework 的 NotifyIcon.Text 上限 63 字符，
+        /// 固定控制在 45 字符以内。
+        /// </summary>
+        private string TrayText(float? cpu, float? gpu)
+        {
+            string state = linkState == LinkState.Connected
+                ? "已连接"
+                : linkState == LinkState.Faulted ? "重连中" : "未连接";
+            string port = string.IsNullOrEmpty(desiredPortName) ? "" : " " + desiredPortName;
+            return string.Format("风扇控制器 | CPU {0} GPU {1} | {2}{3}", TrayTemperature(cpu), TrayTemperature(gpu), state, port);
+        }
+
+        private static string TrayTemperature(float? temperature)
+        {
+            return temperature.HasValue ? temperature.Value.ToString("F1") + "°C" : "--";
+        }
+
         // 最小化时隐藏窗口，只留托盘图标
         private void Form1_Resize(object sender, EventArgs e)
         {
             if (this.WindowState == FormWindowState.Minimized)
             {
                 this.Hide();
+
+                // 首次最小化弹一次气泡，说明程序仍在后台给 ESP32 发温度
+                if (!trayHintShown && trayIcon != null)
+                {
+                    trayHintShown = true;
+                    trayIcon.BalloonTipTitle = "风扇控制器仍在后台运行";
+                    trayIcon.BalloonTipText = "每 5 秒交替向 ESP32 发送 CPU / GPU 温度。双击托盘图标恢复窗口，右键可退出。";
+                    trayIcon.BalloonTipIcon = ToolTipIcon.Info;
+                    trayIcon.ShowBalloonTip(5000);
+                }
             }
         }
 
@@ -118,7 +158,10 @@ namespace CPUwenduhuoqu
         private void ExitFromTray()
         {
             // 先摘掉托盘图标，再走正常关闭流程，避免图标残留
-            trayIcon.Visible = false;
+            if (trayIcon != null)
+            {
+                trayIcon.Visible = false;
+            }
             this.Close();
         }
 
@@ -250,6 +293,13 @@ namespace CPUwenduhuoqu
         private LinkState linkState = LinkState.Idle;
         private string linkMessage = string.Empty;
 
+        // 最近一次读数（供托盘悬停文字使用）
+        private float? lastCpu;
+        private float? lastGpu;
+
+        // 首次最小化到托盘时弹一次气泡提示
+        private bool trayHintShown;
+
         /// <summary>
         /// 记录状态并（仅在状态或文案变化时）刷 UI。
         /// 旧实现每拍无条件 BeginInvoke 把标签写成 Disconnected，现在未连接时不再反复刷。
@@ -265,25 +315,41 @@ namespace CPUwenduhuoqu
             BeginInvokeIfNeeded(() => ApplyLinkState(state, message));
         }
 
-        /// <summary>把串口状态画到界面上（UI 线程）。展示细节集中在这一处。</summary>
+        /// <summary>把串口三态画到界面上（UI 线程）：右上角胶囊的文字 + 前景/底色，状态栏说明，托盘文字。</summary>
         private void ApplyLinkState(LinkState state, string message)
         {
+            Color foreground;
+            Color background;
+            string text;
             switch (state)
             {
                 case LinkState.Connected:
-                    labelConnectionStatus.Text = "Connected";
-                    labelConnectionStatus.ForeColor = Color.Green;
+                    foreground = Theme.StateConnected;
+                    background = Theme.StateConnectedBackground;
+                    text = "● 已连接";
                     break;
                 case LinkState.Faulted:
-                    labelConnectionStatus.Text = "Reconnecting";
-                    labelConnectionStatus.ForeColor = Color.Orange;
+                    foreground = Theme.StateFaulted;
+                    background = Theme.StateFaultedBackground;
+                    text = "● 重连中";
                     break;
                 default:
-                    labelConnectionStatus.Text = "Disconnected";
-                    labelConnectionStatus.ForeColor = Color.Gray;
+                    foreground = Theme.StateDisconnected;
+                    background = Theme.StateDisconnectedBackground;
+                    text = "● 未连接";
                     break;
             }
+
+            panelStatus.FillColor = background;
+            panelStatus.Invalidate();
+            labelConnectionStatus.Text = text;
+            labelConnectionStatus.ForeColor = foreground;
             labelStatus.Text = message;
+
+            if (trayIcon != null)
+            {
+                trayIcon.Text = TrayText(lastCpu, lastGpu);
+            }
         }
 
         #endregion
@@ -704,12 +770,44 @@ namespace CPUwenduhuoqu
             }
         }
 
-        /// <summary>格式化温度标签：有值显示 "xx.x °C"，无值显示 "--"。</summary>
-        private static string FormatTemperatureLabel(string prefix, float? temperature)
+        /// <summary>
+        /// 刷新两张温度卡片（UI 线程）：有值显示 "xx.x"，无值显示 "--"；
+        /// 颜色正常为各自高亮色，>= 65°C 转橙，>= 80°C 转红。
+        /// </summary>
+        private void ApplyTemperatureReadings(float? cpu, float? gpu, string readError)
         {
-            return temperature.HasValue
-                ? prefix + temperature.Value.ToString("F1") + " °C"
-                : prefix + "--";
+            cpuTempLabel.Text = cpu.HasValue ? cpu.Value.ToString("F1") : "--";
+            cpuTempLabel.ForeColor = Theme.TemperatureColor(cpu, Theme.CpuAccent);
+            gpuTempLabel.Text = gpu.HasValue ? gpu.Value.ToString("F1") : "--";
+            gpuTempLabel.ForeColor = Theme.TemperatureColor(gpu, Theme.GpuAccent);
+
+            if (readError != null)
+            {
+                labelStatus.Text = "读取温度出错: " + readError;
+            }
+        }
+
+        /// <summary>
+        /// 刷新"本拍发送方向"与"上次发送"（UI 线程）：发成功时用 CPU 青 / GPU 蓝，没发出去显示灰色。
+        /// </summary>
+        private void ApplySendResult(bool cpuTick, bool sent, string data, DateTime sentAt, float? cpu, float? gpu)
+        {
+            labelDirection.Text = "本拍发送  →  " + (cpuTick ? "CPU" : "GPU");
+            labelDirection.ForeColor = !sent
+                ? Theme.TextSecondary
+                : cpuTick ? Theme.CpuAccent : Theme.GpuAccent;
+
+            if (sent)
+            {
+                labelLastSent.Text = "上次发送 " + data + "  " + sentAt.ToString("HH:mm:ss");
+            }
+
+            lastCpu = cpu;
+            lastGpu = gpu;
+            if (trayIcon != null)
+            {
+                trayIcon.Text = TrayText(cpu, gpu);
+            }
         }
 
         private void DoUpdateAndSend()
@@ -742,19 +840,8 @@ namespace CPUwenduhuoqu
                 readError = FirstLine(ex.Message);
             }
 
-            // 更新温度标签；读不到时显示 "--"
-            float? cpuValue = cpu;
-            float? gpuValue = gpu;
-            string errorText = readError;
-            BeginInvokeIfNeeded(() =>
-            {
-                cpuTempLabel.Text = FormatTemperatureLabel("CPU Temp: ", cpuValue);
-                gpuTempLabel.Text = FormatTemperatureLabel("GPU Temp: ", gpuValue);
-                if (errorText != null)
-                {
-                    labelStatus.Text = "读取温度出错: " + errorText;
-                }
-            });
+            // 先刷温度卡片（不等串口写完），读不到时显示 "--"
+            BeginInvokeIfNeeded(() => ApplyTemperatureReadings(cpu, gpu, readError));
 
             // 每 5 秒交替发送 CPU / GPU 温度，与 ESP32 端协议一致（"CPU65.3" / "GPU55.0"）
             // 计数器与选值逻辑保持不变；重连失败/读不到温度时本拍跳过，节拍相位不变。
@@ -771,10 +858,9 @@ namespace CPUwenduhuoqu
             }
 
             // 即使本拍没有数据（读不到温度）也要走一次状态机，让断开的串口按节拍重连
-            if (ServiceSerialLink(dataToSend))
-            {
-                BeginInvokeIfNeeded(() => labelLastSent.Text = "Last sent: " + dataToSend);
-            }
+            bool sent = ServiceSerialLink(dataToSend);
+            DateTime sentAt = DateTime.Now;
+            BeginInvokeIfNeeded(() => ApplySendResult(sendCpu, sent, dataToSend, sentAt, cpu, gpu));
         }
 
         #endregion
