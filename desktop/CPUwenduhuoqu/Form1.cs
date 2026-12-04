@@ -30,6 +30,11 @@ namespace CPUwenduhuoqu
         // 串口事件线程只置标志、不直接关串口（在事件回调线程里 Close 可能卡死），由下一次定时任务关闭
         private volatile SerialErrorReceivedEventArgs pendingSerialError;
 
+        // 串口重连状态机（详见 "串口管理" region）：目标串口名、断开后的节拍计数与重试次数
+        private string desiredPortName;
+        private int faultedTicks;
+        private int reconnectAttempts;
+
         private System.Windows.Forms.Timer updateTimer;
         // 当前正在执行的温度读取任务：退出时等它结束再释放串口/硬件监控
         private Task updateTask;
@@ -231,18 +236,64 @@ namespace CPUwenduhuoqu
             BeginInvokeIfNeeded(() => labelStatus.Text = message);
         }
 
-        private void SetConnectionStatus(bool connected)
+        /// <summary>串口连接状态（三态）。所有变更经 SetLinkState() 汇总，去重后刷到 UI。</summary>
+        private enum LinkState
         {
-            BeginInvokeIfNeeded(() =>
+            /// <summary>未连接：用户没点过连接，或手动连接失败（不自动重试）</summary>
+            Idle,
+            /// <summary>串口已打开，发送正常</summary>
+            Connected,
+            /// <summary>连上之后断开（拔线 / 发送失败 / 串口异常），按节拍自动重连</summary>
+            Faulted
+        }
+
+        private LinkState linkState = LinkState.Idle;
+        private string linkMessage = string.Empty;
+
+        /// <summary>
+        /// 记录状态并（仅在状态或文案变化时）刷 UI。
+        /// 旧实现每拍无条件 BeginInvoke 把标签写成 Disconnected，现在未连接时不再反复刷。
+        /// </summary>
+        private void SetLinkState(LinkState state, string message)
+        {
+            if (state == linkState && message == linkMessage)
             {
-                labelConnectionStatus.Text = connected ? "Connected" : "Disconnected";
-                labelConnectionStatus.ForeColor = connected ? Color.Green : Color.Red;
-            });
+                return;
+            }
+            linkState = state;
+            linkMessage = message;
+            BeginInvokeIfNeeded(() => ApplyLinkState(state, message));
+        }
+
+        /// <summary>把串口状态画到界面上（UI 线程）。展示细节集中在这一处。</summary>
+        private void ApplyLinkState(LinkState state, string message)
+        {
+            switch (state)
+            {
+                case LinkState.Connected:
+                    labelConnectionStatus.Text = "Connected";
+                    labelConnectionStatus.ForeColor = Color.Green;
+                    break;
+                case LinkState.Faulted:
+                    labelConnectionStatus.Text = "Reconnecting";
+                    labelConnectionStatus.ForeColor = Color.Orange;
+                    break;
+                default:
+                    labelConnectionStatus.Text = "Disconnected";
+                    labelConnectionStatus.ForeColor = Color.Gray;
+                    break;
+            }
+            labelStatus.Text = message;
         }
 
         #endregion
 
         #region 串口管理
+
+        // 断开后退避重连：前 FastRetryTicks 拍每拍（5 秒）试一次，之后每 SlowRetryEveryTicks 拍（30 秒）试一次。
+        // 重连只在 5 秒节拍上进行，不另起定时器 —— CPU/GPU 交替节奏不受影响。
+        private const int FastRetryTicks = 3;
+        private const int SlowRetryEveryTicks = 6;
 
         private void RefreshSerialPorts()
         {
@@ -267,52 +318,87 @@ namespace CPUwenduhuoqu
             RefreshSerialPorts();
         }
 
+        /// <summary>
+        /// 手动连接：成功则记为目标串口（之后断开会自动重连）；
+        /// 失败（串口被占用 / 不存在）进入 Idle 且不自动重试，避免对着一个占用了串口的程序反复开门。
+        /// </summary>
         private void buttonConnect_Click(object sender, EventArgs e)
         {
             if (comboBoxSerialPorts.SelectedItem == null)
             {
-                SetConnectionStatus(false);
-                ShowStatus("请先在列表中选择串口");
+                SetLinkState(LinkState.Idle, "请先在列表中选择串口");
                 return;
             }
 
             string portName = comboBoxSerialPorts.SelectedItem.ToString();
+            bool ok;
+            string error;
+            lock (serialLock)
+            {
+                ok = OpenSerialPortLocked(portName, out error);
+                if (ok)
+                {
+                    desiredPortName = portName;
+                    faultedTicks = 0;
+                    reconnectAttempts = 0;
+                }
+                else
+                {
+                    desiredPortName = null;
+                }
+            }
+
+            if (ok)
+            {
+                SetLinkState(LinkState.Connected, "串口已连接: " + portName);
+            }
+            else
+            {
+                SetLinkState(LinkState.Idle, "连接失败（串口被占用或不存在）: " + error);
+            }
+        }
+
+        /// <summary>创建串口对象。协议参数集中在此处，手动连接与自动重连共用。</summary>
+        private static SerialPort CreateSerialPort(string portName)
+        {
+            return new SerialPort(portName)
+            {
+                BaudRate = 115200,
+                DataBits = 8,
+                Parity = Parity.None,
+                StopBits = StopBits.One,
+                // 与 ESP32 端协议一致：数据以换行符结尾
+                NewLine = "\n",
+                WriteTimeout = 1000
+            };
+        }
+
+        /// <summary>打开串口。调用方必须持有 serialLock；失败时保证串口已关闭、字段已清空。</summary>
+        private bool OpenSerialPortLocked(string portName, out string error)
+        {
+            CloseSerialPortLocked();
             try
             {
-                lock (serialLock)
-                {
-                    CloseSerialPortLocked();
-
-                    SerialPort port = new SerialPort(portName)
-                    {
-                        BaudRate = 115200,
-                        DataBits = 8,
-                        Parity = Parity.None,
-                        StopBits = StopBits.One,
-                        // 与 ESP32 端协议一致：数据以换行符结尾
-                        NewLine = "\n",
-                        WriteTimeout = 1000
-                    };
-                    // 先赋值给字段再 Open：Open 期间就可能触发 ErrorReceived，回调里要能找到这个实例
-                    serialPort = port;
-                    port.ErrorReceived += SerialPort_ErrorReceived;
-                    port.Open();
-                }
-                SetConnectionStatus(true);
-                ShowStatus("串口已连接: " + portName);
+                SerialPort port = CreateSerialPort(portName);
+                // 先赋值给字段再 Open：Open 期间就可能触发 ErrorReceived，回调里要能找到这个实例
+                serialPort = port;
+                port.ErrorReceived += SerialPort_ErrorReceived;
+                port.Open();
+                error = null;
+                return true;
             }
             catch (Exception ex)
             {
-                TryCloseSerialPort();
-                SetConnectionStatus(false);
-                ShowStatus("连接失败: " + ex.Message);
+                CloseSerialPortLocked();
+                error = ex.Message;
+                return false;
             }
         }
 
         /// <summary>
         /// 串口异常（如设备被拔出）。运行在串口库的后台事件线程上：
         /// 这里只记录标志，不在本线程里 Close —— SerialPort.Close 要等事件线程自己退出，
-        /// 在回调线程里关闭会卡死；真正的关闭交给 UI 线程或定时器工作线程。
+        /// 在回调线程里关闭会卡死；真正的关闭交给定时器工作线程（下一个节拍）。
         /// </summary>
         private void SerialPort_ErrorReceived(object sender, SerialErrorReceivedEventArgs e)
         {
@@ -352,44 +438,95 @@ namespace CPUwenduhuoqu
             }
         }
 
+        /// <summary>连接断开：进入 Faulted，重置退避计数。调用方必须持有 serialLock。</summary>
+        private void EnterFaultedStateLocked(string reason)
+        {
+            faultedTicks = 0;
+            reconnectAttempts = 0;
+            SetLinkState(LinkState.Faulted, reason + "，将自动重连 " + desiredPortName);
+        }
+
         /// <summary>
-        /// 仅在串口已连接时发送数据；未连接时返回 false（不报错）。
-        /// 发送失败视为串口断开，自动关闭并更新状态标签。
+        /// 串口链路状态机，定时器工作线程每个节拍（5 秒）调用一次：
+        ///   Idle      —— 用户没连过 / 手动连接失败：什么都不做；
+        ///   Connected —— 发送一行数据；
+        ///   Faulted   —— 按 退避节拍尝试重连，连上则回到 Connected 并继续发送。
+        /// 同时在这里处理串口事件线程上报的异常（此刻不在回调线程里，可以安全 Close）。
+        /// 返回 true 表示本次发送成功。
         /// </summary>
-        private bool SendDataToSerialPort(string data)
+        private bool ServiceSerialLink(string data)
         {
             lock (serialLock)
             {
-                // 串口事件线程报告的异常：此刻不在回调线程里，可以安全关闭
                 if (pendingSerialError != null)
                 {
-                    SerialErrorReceivedEventArgs error = pendingSerialError;
+                    string reason = "串口异常断开: " + pendingSerialError.EventType;
                     CloseSerialPortLocked();
-                    ShowStatus("串口异常断开: " + error.EventType);
+                    EnterFaultedStateLocked(reason);
                 }
 
-                SerialPort port = serialPort;
-                if (port == null || !port.IsOpen)
+                if (serialPort == null || !serialPort.IsOpen)
                 {
-                    // 未连接：标记为断开
-                    SetConnectionStatus(false);
+                    if (desiredPortName == null)
+                    {
+                        return false; // Idle：不自动重试
+                    }
+
+                    // Faulted：退避重连
+                    faultedTicks++;
+                    bool retryDue = faultedTicks <= FastRetryTicks
+                        || faultedTicks % SlowRetryEveryTicks == 0;
+                    if (!retryDue)
+                    {
+                        return false;
+                    }
+
+                    reconnectAttempts++;
+                    string error;
+                    if (!OpenSerialPortLocked(desiredPortName, out error))
+                    {
+                        SetLinkState(LinkState.Faulted, string.Format(
+                            "串口断开，第 {0} 次重连失败: {1}；将继续自动重试",
+                            reconnectAttempts, FirstLine(error)));
+                        return false;
+                    }
+
+                    string recovered = reconnectAttempts == 1
+                        ? "串口已重新连接: " + desiredPortName
+                        : string.Format("串口已重新连接: {0}（第 {1} 次重试成功）", desiredPortName, reconnectAttempts);
+                    faultedTicks = 0;
+                    reconnectAttempts = 0;
+                    SetLinkState(LinkState.Connected, recovered);
+                }
+
+                if (data == null)
+                {
                     return false;
                 }
 
                 try
                 {
-                    port.WriteLine(data);
+                    serialPort.WriteLine(data);
                     return true;
                 }
                 catch (Exception ex)
                 {
                     CloseSerialPortLocked();
-                    ShowStatus("发送失败，串口已断开: " + ex.Message);
+                    EnterFaultedStateLocked("发送失败，串口已断开: " + FirstLine(ex.Message));
+                    return false;
                 }
             }
+        }
 
-            SetConnectionStatus(false);
-            return false;
+        /// <summary>异常信息只取第一行，避免把整段堆栈塞进状态栏。</summary>
+        private static string FirstLine(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "未知错误";
+            }
+            int newline = text.IndexOf('\n');
+            return newline < 0 ? text : text.Substring(0, newline).TrimEnd('\r');
         }
 
         #endregion
@@ -518,30 +655,53 @@ namespace CPUwenduhuoqu
 
         #region 定时任务
 
+        // 上一次读取开始的时间；超过 SlowUpdateWarnSeconds 仍未结束时在状态栏提示（只提示一次）
+        private DateTime updateStartedAt = DateTime.UtcNow;
+        private bool slowUpdateReported;
+        private const int SlowUpdateWarnSeconds = 15;
+
         private void UpdateTimer_Tick(object sender, EventArgs e)
         {
-            // 上一次读取尚未完成则跳过本次，避免重入
-            if (isUpdating)
+            // 定时器回调整体兜底：任何异常都不能冒到 UI 线程（WinForms Timer 的 Tick 异常会走 Application.ThreadException）
+            try
             {
-                return;
-            }
+                // 上一次读取尚未完成则跳过本次，避免重入
+                if (isUpdating)
+                {
+                    if (!slowUpdateReported
+                        && (DateTime.UtcNow - updateStartedAt).TotalSeconds >= SlowUpdateWarnSeconds)
+                    {
+                        slowUpdateReported = true;
+                        ShowStatus("读取温度耗时过长，仍在等待上一次读取完成...");
+                    }
+                    return;
+                }
 
-            isUpdating = true;
-            updateTask = Task.Run(() =>
+                slowUpdateReported = false;
+                updateStartedAt = DateTime.UtcNow;
+                isUpdating = true;
+                updateTask = Task.Run(() =>
+                {
+                    try
+                    {
+                        DoUpdateAndSend();
+                    }
+                    catch (Exception ex)
+                    {
+                        // 读温失败只上报，不影响下一拍，也不碰 UI 线程
+                        ShowStatus("读取温度出错: " + FirstLine(ex.Message));
+                    }
+                    finally
+                    {
+                        isUpdating = false;
+                    }
+                });
+            }
+            catch (Exception ex)
             {
-                try
-                {
-                    DoUpdateAndSend();
-                }
-                catch (Exception ex)
-                {
-                    ShowStatus("读取温度出错: " + ex.Message);
-                }
-                finally
-                {
-                    isUpdating = false;
-                }
-            });
+                isUpdating = false;
+                ShowStatus("定时任务启动失败: " + FirstLine(ex.Message));
+            }
         }
 
         /// <summary>格式化温度标签：有值显示 "xx.x °C"，无值显示 "--"。</summary>
@@ -561,24 +721,43 @@ namespace CPUwenduhuoqu
                 return;
             }
 
-            // 常驻 Computer：每次只刷新传感器值，不再重建实例
-            currentComputer.Accept(new UpdateVisitor());
+            // 读温单独兜底：硬件监控抛异常时标签显示 "--"、本拍不发送，但不影响串口链路维护
+            float? cpu = null;
+            float? gpu = null;
+            string readError = null;
+            try
+            {
+                // 常驻 Computer：每次只刷新传感器值，不再重建实例
+                currentComputer.Accept(new UpdateVisitor());
 
-            float? cpu = ReadFirstTemperature(currentComputer.Hardware, HardwareType.Cpu);
-            float? gpu = ReadFirstTemperature(
-                currentComputer.Hardware,
-                HardwareType.GpuAmd,
-                HardwareType.GpuNvidia,
-                HardwareType.GpuIntel);
+                cpu = ReadFirstTemperature(currentComputer.Hardware, HardwareType.Cpu);
+                gpu = ReadFirstTemperature(
+                    currentComputer.Hardware,
+                    HardwareType.GpuAmd,
+                    HardwareType.GpuNvidia,
+                    HardwareType.GpuIntel);
+            }
+            catch (Exception ex)
+            {
+                readError = FirstLine(ex.Message);
+            }
 
             // 更新温度标签；读不到时显示 "--"
+            float? cpuValue = cpu;
+            float? gpuValue = gpu;
+            string errorText = readError;
             BeginInvokeIfNeeded(() =>
             {
-                cpuTempLabel.Text = FormatTemperatureLabel("CPU Temp: ", cpu);
-                gpuTempLabel.Text = FormatTemperatureLabel("GPU Temp: ", gpu);
+                cpuTempLabel.Text = FormatTemperatureLabel("CPU Temp: ", cpuValue);
+                gpuTempLabel.Text = FormatTemperatureLabel("GPU Temp: ", gpuValue);
+                if (errorText != null)
+                {
+                    labelStatus.Text = "读取温度出错: " + errorText;
+                }
             });
 
             // 每 5 秒交替发送 CPU / GPU 温度，与 ESP32 端协议一致（"CPU65.3" / "GPU55.0"）
+            // 计数器与选值逻辑保持不变；重连失败/读不到温度时本拍跳过，节拍相位不变。
             bool sendCpu = (timerCounter % 2 == 0);
             float? selectedTemperature = sendCpu ? cpu : gpu;
             string dataToSend = selectedTemperature.HasValue
@@ -591,7 +770,8 @@ namespace CPUwenduhuoqu
                 return;
             }
 
-            if (dataToSend != null && SendDataToSerialPort(dataToSend))
+            // 即使本拍没有数据（读不到温度）也要走一次状态机，让断开的串口按节拍重连
+            if (ServiceSerialLink(dataToSend))
             {
                 BeginInvokeIfNeeded(() => labelLastSent.Text = "Last sent: " + dataToSend);
             }
