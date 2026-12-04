@@ -20,8 +20,19 @@ namespace CPUwenduhuoqu
 
         // 常驻的硬件监控实例：只创建/打开一次，不再每 5 秒 new + Open/Close
         private Computer computer;
+        // 硬件监控实例的赋值（后台初始化）与释放（退出）来自不同线程，加锁避免"关闭后才初始化完成"的泄漏
+        private readonly object hardwareLock = new object();
+
         private SerialPort serialPort;
+        // 串口的打开/关闭/发送与退出清理可能来自不同线程（UI、定时器工作线程、串口事件线程），统一加锁
+        private readonly object serialLock = new object();
+
+        // 串口事件线程只置标志、不直接关串口（在事件回调线程里 Close 可能卡死），由下一次定时任务关闭
+        private volatile SerialErrorReceivedEventArgs pendingSerialError;
+
         private System.Windows.Forms.Timer updateTimer;
+        // 当前正在执行的温度读取任务：退出时等它结束再释放串口/硬件监控
+        private Task updateTask;
 
         // 系统托盘：最小化时隐藏窗口，只留托盘图标
         private System.Windows.Forms.NotifyIcon trayIcon;
@@ -32,6 +43,9 @@ namespace CPUwenduhuoqu
 
         // 防止上一次读取尚未完成时定时器重入
         private volatile bool isUpdating = false;
+
+        // 窗体已进入关闭流程：后台线程不再触碰 UI / 串口 / 硬件监控
+        private volatile bool isClosing = false;
 
         public Form1()
         {
@@ -45,15 +59,7 @@ namespace CPUwenduhuoqu
         private void SetupTrayIcon()
         {
             trayIcon = new System.Windows.Forms.NotifyIcon();
-            try
-            {
-                // 优先用程序自身图标，失败则退回系统默认图标
-                trayIcon.Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            }
-            catch
-            {
-                trayIcon.Icon = SystemIcons.Application;
-            }
+            trayIcon.Icon = LoadTrayIcon();
             trayIcon.Text = "CPU温度监控（双击恢复）";
             trayIcon.Visible = true;
 
@@ -64,6 +70,27 @@ namespace CPUwenduhuoqu
             trayIcon.ContextMenuStrip = trayMenu;
 
             trayIcon.DoubleClick += (s, e) => ShowFromTray();
+        }
+
+        /// <summary>
+        /// 托盘图标：优先用程序自身图标。注意 ExtractAssociatedIcon 取不到图标时不抛异常而是返回 null，
+        /// 必须显式判空并退回系统默认图标；否则托盘里没有图标，窗口最小化后无从恢复。
+        /// </summary>
+        private static Icon LoadTrayIcon()
+        {
+            try
+            {
+                Icon icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (icon != null)
+                {
+                    return icon;
+                }
+            }
+            catch
+            {
+                // 落到下面的默认图标
+            }
+            return SystemIcons.Application;
         }
 
         // 最小化时隐藏窗口，只留托盘图标
@@ -77,8 +104,9 @@ namespace CPUwenduhuoqu
 
         private void ShowFromTray()
         {
-            this.Show();
+            // 先恢复窗口状态再显示：先 Show 再改 WindowState 时，窗口可能停在最小化位置
             this.WindowState = FormWindowState.Normal;
+            this.Show();
             this.Activate();
         }
 
@@ -241,8 +269,6 @@ namespace CPUwenduhuoqu
 
         private void buttonConnect_Click(object sender, EventArgs e)
         {
-            TryCloseSerialPort();
-
             if (comboBoxSerialPorts.SelectedItem == null)
             {
                 SetConnectionStatus(false);
@@ -250,22 +276,30 @@ namespace CPUwenduhuoqu
                 return;
             }
 
+            string portName = comboBoxSerialPorts.SelectedItem.ToString();
             try
             {
-                serialPort = new SerialPort(comboBoxSerialPorts.SelectedItem.ToString())
+                lock (serialLock)
                 {
-                    BaudRate = 115200,
-                    DataBits = 8,
-                    Parity = Parity.None,
-                    StopBits = StopBits.One,
-                    // 与 ESP32 端协议一致：数据以换行符结尾
-                    NewLine = "\n",
-                    WriteTimeout = 1000
-                };
-                serialPort.ErrorReceived += SerialPort_ErrorReceived;
-                serialPort.Open();
+                    CloseSerialPortLocked();
+
+                    SerialPort port = new SerialPort(portName)
+                    {
+                        BaudRate = 115200,
+                        DataBits = 8,
+                        Parity = Parity.None,
+                        StopBits = StopBits.One,
+                        // 与 ESP32 端协议一致：数据以换行符结尾
+                        NewLine = "\n",
+                        WriteTimeout = 1000
+                    };
+                    // 先赋值给字段再 Open：Open 期间就可能触发 ErrorReceived，回调里要能找到这个实例
+                    serialPort = port;
+                    port.ErrorReceived += SerialPort_ErrorReceived;
+                    port.Open();
+                }
                 SetConnectionStatus(true);
-                ShowStatus("串口已连接: " + serialPort.PortName);
+                ShowStatus("串口已连接: " + portName);
             }
             catch (Exception ex)
             {
@@ -275,15 +309,26 @@ namespace CPUwenduhuoqu
             }
         }
 
-        /// <summary>串口异常（如设备被拔出）时标记断开。</summary>
+        /// <summary>
+        /// 串口异常（如设备被拔出）。运行在串口库的后台事件线程上：
+        /// 这里只记录标志，不在本线程里 Close —— SerialPort.Close 要等事件线程自己退出，
+        /// 在回调线程里关闭会卡死；真正的关闭交给 UI 线程或定时器工作线程。
+        /// </summary>
         private void SerialPort_ErrorReceived(object sender, SerialErrorReceivedEventArgs e)
         {
-            TryCloseSerialPort();
-            SetConnectionStatus(false);
-            ShowStatus("串口异常断开: " + e.EventType);
+            pendingSerialError = e;
         }
 
         private void TryCloseSerialPort()
+        {
+            lock (serialLock)
+            {
+                CloseSerialPortLocked();
+            }
+        }
+
+        /// <summary>调用方必须持有 serialLock。</summary>
+        private void CloseSerialPortLocked()
         {
             try
             {
@@ -303,6 +348,7 @@ namespace CPUwenduhuoqu
             finally
             {
                 serialPort = null;
+                pendingSerialError = null;
             }
         }
 
@@ -312,25 +358,38 @@ namespace CPUwenduhuoqu
         /// </summary>
         private bool SendDataToSerialPort(string data)
         {
-            if (serialPort == null || !serialPort.IsOpen)
+            lock (serialLock)
             {
-                // 下次发送前自动检测：未连接则标记为断开
-                SetConnectionStatus(false);
-                return false;
+                // 串口事件线程报告的异常：此刻不在回调线程里，可以安全关闭
+                if (pendingSerialError != null)
+                {
+                    SerialErrorReceivedEventArgs error = pendingSerialError;
+                    CloseSerialPortLocked();
+                    ShowStatus("串口异常断开: " + error.EventType);
+                }
+
+                SerialPort port = serialPort;
+                if (port == null || !port.IsOpen)
+                {
+                    // 未连接：标记为断开
+                    SetConnectionStatus(false);
+                    return false;
+                }
+
+                try
+                {
+                    port.WriteLine(data);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    CloseSerialPortLocked();
+                    ShowStatus("发送失败，串口已断开: " + ex.Message);
+                }
             }
 
-            try
-            {
-                serialPort.WriteLine(data);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                TryCloseSerialPort();
-                SetConnectionStatus(false);
-                ShowStatus("发送失败，串口已断开: " + ex.Message);
-                return false;
-            }
+            SetConnectionStatus(false);
+            return false;
         }
 
         #endregion
@@ -354,7 +413,18 @@ namespace CPUwenduhuoqu
                     };
                     instance.Open();
                     instance.Accept(new UpdateVisitor()); // 首次遍历，填充传感器
-                    computer = instance;
+
+                    lock (hardwareLock)
+                    {
+                        if (isClosing)
+                        {
+                            // 初始化期间用户已退出：FormClosing 没等到这个实例，由这里负责释放
+                            instance.Close();
+                            (instance as IDisposable)?.Dispose();
+                            return;
+                        }
+                        computer = instance;
+                    }
                     ShowStatus("硬件监控已初始化");
                 }
                 catch (Exception ex)
@@ -373,7 +443,28 @@ namespace CPUwenduhuoqu
 
         private void Form1_FormClosing(object sender, FormClosingEventArgs e)
         {
-            // 清理托盘图标，避免退出后残留
+            // 1) 先拦住后台线程：之后它们不再碰 UI / 串口 / 硬件监控
+            isClosing = true;
+
+            // 2) 停定时器；在途的读取任务等它收尾（最多 2 秒），避免与下面的释放并发
+            if (updateTimer != null)
+            {
+                updateTimer.Stop();
+                updateTimer.Dispose();
+                updateTimer = null;
+            }
+            try
+            {
+                updateTask?.Wait(2000);
+            }
+            catch (AggregateException)
+            {
+                // 任务内部的异常已在任务内上报
+            }
+
+            ReleaseResources();
+
+            // 3) 清理托盘图标，避免退出后残留
             if (trayIcon != null)
             {
                 trayIcon.Visible = false;
@@ -385,20 +476,33 @@ namespace CPUwenduhuoqu
                 trayMenu.Dispose();
                 trayMenu = null;
             }
+        }
 
-            updateTimer?.Stop();
-            updateTimer?.Dispose();
+        /// <summary>释放串口与硬件监控；FormClosing 与 Dispose 共用，保证只执行一次。</summary>
+        private void ReleaseResources()
+        {
+            lock (resourceLock)
+            {
+                if (resourcesReleased)
+                {
+                    return;
+                }
+                resourcesReleased = true;
+            }
 
             TryCloseSerialPort();
 
             try
             {
-                if (computer != null)
+                lock (hardwareLock)
                 {
-                    computer.Close();
-                    // 0.9.3 的 Computer 实现 IDisposable；用 as 转换避免对接口的强依赖
-                    (computer as IDisposable)?.Dispose();
-                    computer = null;
+                    if (computer != null)
+                    {
+                        computer.Close();
+                        // 0.9.3 的 Computer 实现 IDisposable；用 as 转换避免对接口的强依赖
+                        (computer as IDisposable)?.Dispose();
+                        computer = null;
+                    }
                 }
             }
             catch
@@ -406,6 +510,9 @@ namespace CPUwenduhuoqu
                 // 关闭时的异常忽略
             }
         }
+
+        private readonly object resourceLock = new object();
+        private bool resourcesReleased;
 
         #endregion
 
@@ -420,7 +527,7 @@ namespace CPUwenduhuoqu
             }
 
             isUpdating = true;
-            Task.Run(() =>
+            updateTask = Task.Run(() =>
             {
                 try
                 {
@@ -448,17 +555,18 @@ namespace CPUwenduhuoqu
         private void DoUpdateAndSend()
         {
             // 初始化尚未完成或失败时静默跳过（状态标签已有提示）
-            if (computer == null)
+            Computer currentComputer = computer;
+            if (currentComputer == null || isClosing)
             {
                 return;
             }
 
             // 常驻 Computer：每次只刷新传感器值，不再重建实例
-            computer.Accept(new UpdateVisitor());
+            currentComputer.Accept(new UpdateVisitor());
 
-            float? cpu = ReadFirstTemperature(computer.Hardware, HardwareType.Cpu);
+            float? cpu = ReadFirstTemperature(currentComputer.Hardware, HardwareType.Cpu);
             float? gpu = ReadFirstTemperature(
-                computer.Hardware,
+                currentComputer.Hardware,
                 HardwareType.GpuAmd,
                 HardwareType.GpuNvidia,
                 HardwareType.GpuIntel);
@@ -477,6 +585,11 @@ namespace CPUwenduhuoqu
                 ? (sendCpu ? "CPU" : "GPU") + selectedTemperature.Value.ToString("F1")
                 : null;
             timerCounter++;
+
+            if (isClosing)
+            {
+                return;
+            }
 
             if (dataToSend != null && SendDataToSerialPort(dataToSend))
             {

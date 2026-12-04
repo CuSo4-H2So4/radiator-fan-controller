@@ -6,9 +6,26 @@ namespace CPUwenduhuoqu
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && (components != null))
+            // 窗体不经过 FormClosing 就被释放时（如 Application.Exit），托盘图标/定时器/串口也要在这里释放，
+            // 否则会在托盘留下"幽灵图标"、串口句柄到进程结束才归还
+            if (disposing)
             {
-                components.Dispose();
+                isClosing = true;
+                if (trayIcon != null)
+                {
+                    trayIcon.Visible = false;
+                }
+                if (updateTimer != null)
+                {
+                    updateTimer.Stop();
+                    updateTimer.Dispose();
+                    updateTimer = null;
+                }
+                ReleaseResources();
+                if (components != null)
+                {
+                    components.Dispose();
+                }
             }
             base.Dispose(disposing);
         }
